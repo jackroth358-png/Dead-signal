@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>DEAD SIGNAL — Play</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<meta name="theme-color" content="#8b0000">
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#0a0a0a; color:#ddd; font-family:'Courier New', monospace; overflow:hidden; touch-action:none; user-select:none; }
+  canvas { display:block; background:#111; cursor:crosshair; touch-action:none; }
+  #hud { position:fixed; top:10px; left:10px; font-size:13px; background:rgba(0,0,0,0.6); padding:8px 12px; border-left:3px solid #c00; pointer-events:none; line-height:1.6; z-index:5; }
+  .bar { width:140px; height:8px; background:#333; margin-top:2px; }
+  .bar > div { height:100%; transition:width 0.15s; }
+  #chatbox { position:fixed; bottom:10px; left:10px; width:300px; height:100px; background:rgba(0,0,0,0.6); padding:6px; font-size:12px; overflow-y:auto; z-index:5; }
+  #chatinput { position:fixed; bottom:115px; left:10px; width:300px; padding:6px; background:#111; color:#ddd; border:1px solid #444; z-index:5; }
+  #namebox { position:fixed; top:10px; right:10px; background:rgba(0,0,0,0.6); padding:8px; z-index:5; }
+  #namebox input { background:#111; color:#ddd; border:1px solid #444; padding:4px; width:120px; }
+  .dead { color:#c00; }
+  #touch { position:fixed; inset:0; pointer-events:none; z-index:4; display:none; }
+  #joystick { position:absolute; bottom:80px; left:60px; width:140px; height:140px; border-radius:50%; background:rgba(255,255,255,0.08); border:2px solid rgba(255,255,255,0.2); pointer-events:auto; }
+  #joystickKnob { position:absolute; top:50%; left:50%; width:56px; height:56px; margin:-28px 0 0 -28px; border-radius:50%; background:rgba(60,255,107,0.5); border:2px solid #3cff6b; }
+  #fireBtn { position:absolute; bottom:120px; right:60px; width:100px; height:100px; border-radius:50%; background:rgba(200,0,0,0.35); border:3px solid #c00; color:#fff; font-weight:bold; pointer-events:auto; }
+  #reloadBtn { position:absolute; bottom:40px; right:180px; width:70px; height:70px; border-radius:50%; background:rgba(255,200,0,0.25); border:2px solid #cc0; color:#fff; font-size:12px; pointer-events:auto; }
+  @media (pointer: coarse) { #touch { display:block; } }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<div id="hud">
+  <div>HP: <span id="hp">100</span></div>
+  <div class="bar"><div id="hpbar" style="width:100%;background:#c00"></div></div>
+  <div>Infection: <span id="inf">0</span>%</div>
+  <div>Score: <span id="score">0</span></div>
+  <div>Status: <span id="status">OK</span></div>
+  <div>Players: <span id="pcount">0</span></div>
+  <div>Ammo: <span id="ammo">12</span>/12</div>
+</div>
+<div id="namebox">Name: <input id="nameinput" placeholder="Survivor"></div>
+<input id="chatinput" placeholder="Press Enter to chat...">
+<div id="chatbox"></div>
+<div id="touch">
+  <div id="joystick"><div id="joystickKnob"></div></div>
+  <button id="fireBtn">FIRE</button>
+  <button id="reloadBtn">RLD</button>
+</div>
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+function resize() { canvas.width = innerWidth; canvas.height = innerHeight; }
+resize(); addEventListener('resize', resize);
+const WS_URL = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+const ws = new WebSocket(WS_URL);
+let YOU = null;
+let WORLD = { w: 2400, h: 1600 };
+const players = new Map();
+const zombies = new Map();
+const shots = [];
+const local = { x:1200, y:800, angle:0, hp:100, infected:0, score:0, dead:false, ammo:12, reloading:false };
+let cam = { x:0, y:0 };
+const mouse = { x:0, y:0 };
+ws.onopen = () => console.log('Connected');
+ws.onmessage = (e) => {
+  const msg = JSON.parse(e.data);
+  switch (msg.type) {
+    case 'init':
+      YOU = msg.you; WORLD = msg.world;
+      msg.players.forEach(p => players.set(p.id, p));
+      msg.zombies.forEach(z => zombies.set(z.id, z));
+      const me = msg.players.find(p => p.id === YOU);
+      local.x = me.x; local.y = me.y;
+      break;
+    case 'playerJoin': players.set(msg.player.id, msg.player); addChat(`*** ${msg.player.name} joined`); break;
+    case 'playerLeave': players.delete(msg.id); break;
+    case 'state': msg.players.forEach(p => players.set(p.id, p)); zombies.clear(); msg.zombies.forEach(z => zombies.set(z.id, z)); break;
+    case 'shot': shots.push({ x:msg.x, y:msg.y, angle:msg.angle, t:Date.now() }); if (msg.by === YOU) local.ammo = Math.max(0, local.ammo - 1); break;
+    case 'chat': addChat(`${msg.name}: ${msg.text}`); break;
+    case 'playerDied': addChat(`💀 ${msg.name} died!`); if (msg.id === YOU) local.dead = true; break;
+    case 'playerRespawn': if (msg.player.id === YOU) { local.dead = false; local.hp = 100; local.infected = 0; } break;
+  }
+};
+function addChat(text) { const b = document.getElementById('chatbox'); const d = document.createElement('div'); d.textContent = text; b.appendChild(d); b.scrollTop = b.scrollHeight; }
+const keys = {};
+addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; if (e.key === 'r' || e.key === 'R') reload(); });
+addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; });
+addEventListener('mousedown', e => { if (e.button === 0) shoot(); });
+document.getElementById('nameinput').addEventListener('change', e => ws.send(JSON.stringify({ type:'setName', name:e.target.value })));
+document.getElementById('chatinput').addEventListener('keydown', e => { if (e.key === 'Enter') { const t = e.target.value.trim(); if (t) ws.send(JSON.stringify({ type:'chat', text:t })); e.target.value = ''; e.target.blur(); } });
+const joystick = document.getElementById('joystick');
+const knob = document.getElementById('joystickKnob');
+let touchMove = { x:0, y:0 }; let touchAimAngle = 0; let touchFireHeld = false;
+function startJoystick(e) {
+  e.preventDefault();
+  const rect = joystick.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
+  const move = (ev) => {
+    const t = ev.touches ? ev.touches[0] : ev;
+    let dx = t.clientX - cx, dy = t.clientY - cy;
+    const max = rect.width / 2 - 20, d = Math.hypot(dx, dy);
+    if (d > max) { dx = dx / d * max; dy = dy / d * max; }
+    knob.style.transform = `translate(${dx}px, ${dy}px)`;
+    touchMove.x = dx / max; touchMove.y = dy / max;
+    touchAimAngle = Math.atan2(dy, dx);
+  };
+  const end = () => { knob.style.transform = ''; touchMove.x = 0; touchMove.y = 0; document.removeEventListener('touchmove', move); document.removeEventListener('touchend', end); };
+  document.addEventListener('touchmove', move, { passive: false });
+  document.addEventListener('touchend', end);
+}
+joystick.addEventListener('touchstart', startJoystick, { passive: false });
+document.getElementById('fireBtn').addEventListener('touchstart', (e) => { e.preventDefault(); touchFireHeld = true; shoot(); const iv = setInterval(() => { if (touchFireHeld) shoot(); else clearInterval(iv); }, 250); });
+document.getElementById('fireBtn').addEventListener('touchend', (e) => { e.preventDefault(); touchFireHeld = false; });
+document.getElementById('reloadBtn').addEventListener('touchstart', (e) => { e.preventDefault(); reload(); });
+function shoot() { if (local.dead || local.reloading) return; if (local.ammo <= 0) { reload(); return; } ws.send(JSON.stringify({ type:'shoot', angle:local.angle })); }
+function reload() { if (local.reloading || local.ammo >= 12) return; local.reloading = true; setTimeout(() => { local.ammo = 12; local.reloading = false; }, 1500); }
+let lastSend = 0;
+function loop() {
+  requestAnimationFrame(loop);
+  const now = Date.now();
+  if (!local.dead) {
+    const speed = 3;
+    let dx = 0, dy = 0;
+    if (keys['w'] || keys['arrowup']) dy -= 1;
+    if (keys['s'] || keys['arrowdown']) dy += 1;
+    if (keys['a'] || keys['arrowleft']) dx -= 1;
+    if (keys['d'] || keys['arrowright']) dx += 1;
+    if (touchMove.x || touchMove.y) { dx = touchMove.x; dy = touchMove.y; }
+    const len = Math.hypot(dx, dy) || 1;
+    if (dx || dy) { local.x += (dx / len) * speed; local.y += (dy / len) * speed; }
+    local.x = Math.max(20, Math.min(WORLD.w - 20, local.x));
+    local.y = Math.max(20, Math.min(WORLD.h - 20, local.y));
+    if (touchMove.x || touchMove.y) local.angle = touchAimAngle;
+    else { const wmx = mouse.x + cam.x, wmy = mouse.y + cam.y; local.angle = Math.atan2(wmy - local.y, wmx - local.x); }
+    if (now - lastSend > 50) { ws.send(JSON.stringify({ type:'move', x:local.x, y:local.y, angle:local.angle })); lastSend = now; }
+    if (local.infected > 0) { local.hp -= 0.008; if (local.hp <= 0 && !local.dead) { local.dead = true; ws.send(JSON.stringify({ type:'bite' })); } }
+    for (const z of zombies.values()) { const d = Math.hypot(z.x - local.x, z.y - local.y); if (d < 30 && now % 1000 < 100) { ws.send(JSON.stringify({ type:'bite' })); local.hp = Math.max(0, local.hp - 12); local.infected = Math.min(100, local.infected + 25); } }
+  }
+  cam.x = local.x - canvas.width / 2; cam.y = local.y - canvas.height / 2;
+  render(); updateHUD();
+}
+function render() {
+  ctx.fillStyle = '#111'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = '#1a1a1a'; ctx.lineWidth = 1;
+  const grid = 100; const startX = -(cam.x % grid), startY = -(cam.y % grid);
+  for (let x = startX; x < canvas.width; x += grid) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, canvas.height); ctx.stroke(); }
+  for (let y = startY; y < canvas.height; y += grid) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(canvas.width, y); ctx.stroke(); }
+  ctx.strokeStyle = '#333'; ctx.lineWidth = 4; ctx.strokeRect(-cam.x, -cam.y, WORLD.w, WORLD.h);
+  for (let i = shots.length - 1; i >= 0; i--) { const s = shots[i]; if (Date.now() - s.t > 150) { shots.splice(i, 1); continue; } const alpha = 1 - (Date.now() - s.t) / 150; ctx.strokeStyle = `rgba(255,220,100,${alpha})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(s.x - cam.x, s.y - cam.y); ctx.lineTo(s.x - cam.x + Math.cos(s.angle)*400, s.y - cam.y + Math.sin(s.angle)*400); ctx.stroke(); }
+  for (const z of zombies.values()) { const sx = z.x - cam.x, sy = z.y - cam.y; if (sx < -50 || sx > canvas.width + 50 || sy < -50 || sy > canvas.height + 50) continue; ctx.fillStyle = z.state === 'chase' ? '#8b0000' : '#4a5'; ctx.beginPath(); ctx.arc(sx, sy, 12, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#000'; ctx.lineWidth = 2; ctx.stroke(); ctx.fillStyle = '#f00'; ctx.beginPath(); ctx.arc(sx + Math.cos(z.angle)*5, sy + Math.sin(z.angle)*5, 2, 0, Math.PI * 2); ctx.fill(); }
+  for (const p of players.values()) { if (p.id === YOU) continue; const sx = p.x - cam.x, sy = p.y - cam.y; ctx.fillStyle = p.hp > 0 ? '#4a9eff' : '#555'; ctx.beginPath(); ctx.arc(sx, sy, 12, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 1; ctx.stroke(); ctx.fillStyle = '#fff'; ctx.font = '11px monospace'; ctx.fillText(p.name, sx - 20, sy - 18); }
+  const sx = local.x - cam.x, sy = local.y - cam.y;
+  ctx.fillStyle = local.dead ? '#555' : '#3cff6b'; ctx.beginPath(); ctx.arc(sx, sy, 13, 0, Math.PI * 2); ctx.fill(); ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.strokeStyle = '#3cff6b'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(sx, sy); ctx.lineTo(sx + Math.cos(local.angle)*22, sy + Math.sin(local.angle)*22); ctx.stroke();
+  if (!('ontouchstart' in window)) { ctx.strokeStyle = '#fff'; ctx.beginPath(); ctx.moveTo(mouse.x - 8, mouse.y); ctx.lineTo(mouse.x + 8, mouse.y); ctx.moveTo(mouse.x, mouse.y - 8); ctx.lineTo(mouse.x, mouse.y + 8); ctx.stroke(); }
+}
+function updateHUD() {
+  document.getElementById('hp').textContent = Math.round(local.hp);
+  document.getElementById('hpbar').style.width = local.hp + '%';
+  document.getElementById('inf').textContent = Math.round(local.infected);
+  document.getElementById('score').textContent = local.score;
+  document.getElementById('pcount').textContent = players.size;
+  document.getElementById('ammo').textContent = local.reloading ? '...' : local.ammo;
+  const status = document.getElementById('status');
+  if (local.dead) { status.textContent = 'DEAD – respawning...'; status.className = 'dead'; }
+  else if (local.infected > 70) { status.textContent = 'CRITICAL INFECTION'; status.className = 'dead'; }
+  else { status.textContent = 'OK'; status.className = ''; }
+}
+loop();
+</script>
+</body>
+</html>
